@@ -68,7 +68,7 @@ BASE = {
             "Return Success",
             "Webhook",
         },
-        "invariant": "b29be5796bb88c9d22e28ae8cff6a6a5fc3bf0805b84d3edbf28533a9b964f6f",
+        "invariant": "317eb612c40952180cd2e38c871a5b798b019f40fa6eb7506120988c0abb6c9a",
         "callbacks": 2,
     },
     "FGC THN - Start.gg Check.json": {
@@ -835,7 +835,8 @@ REGISTER_CONTEXT = {
 
 def test_register_provider_submit_has_no_retry_or_redirect_and_bounded_full_text_response():
     version = flow_version(REGISTER)
-    for name, timeout in (("Call eBas API", 75000), ("Report Member Status", 10000)):
+    # GH#13: accepted submits have taken up to 175 s; a late acceptance still reaches the callback.
+    for name, timeout in (("Call eBas API", 200000), ("Report Member Status", 10000)):
         node = node_named(version, name)
         options = node["parameters"]["options"]
         assert options["timeout"] == timeout
@@ -844,6 +845,8 @@ def test_register_provider_submit_has_no_retry_or_redirect_and_bounded_full_text
             "neverError": True,
             "fullResponse": True,
             "responseFormat": "text",
+            # n8n stores text bodies in "data" unless told otherwise; our Code nodes read "body".
+            "outputPropertyName": "body",
         }
         assert node["onError"] == "continueRegularOutput"
         assert node["retryOnFail"] is False
@@ -1063,6 +1066,99 @@ def test_register_provider_body_uses_json_serialization_for_special_characters()
     assert body["api_key"] == "synthetic-only"
     assert body["member"]["email"] == context["email"]
     assert body["member"]["member_nick"] == context["nick"]
+
+
+def n8n_text_response(node, status, body):
+    """Mirror n8n 2.4.8 HttpRequestV3 (fullResponse + text), driven by the node's own options."""
+    options = node["parameters"]["options"]["response"]["response"]
+    assert options["fullResponse"] is True and options["responseFormat"] == "text"
+    return {
+        options.get("outputPropertyName", "data"): body,
+        "headers": {"content-type": "application/json"},
+        "statusCode": status,
+        "statusMessage": "synthetic",
+    }
+
+
+@pytest.mark.parametrize(
+    "status,body,expected",
+    [
+        (200, '{"stored_member":true,"request_result":"success"}', "accepted"),
+        (
+            200,
+            '{"stored_member":false,"request_result":"fail","member_errors":{"phone1":["Invalid"]}}',
+            "rejected",
+        ),
+        (503, '{"stored_member":true,"request_result":"success"}', "outcome_unknown"),
+        (
+            422,
+            '{"stored_member":false,"request_result":"fail","member_errors":{"phone1":["Invalid"]}}',
+            "rejected",
+        ),
+        (422, '{"stored_member":true,"request_result":"success"}', "outcome_unknown"),
+        (
+            200,
+            '{"request_result":"fail","member_errors":{"socialsecuritynumber":["Identical request is already '
+            'being processed. Wait for the response before making a new request."]}}',
+            "outcome_unknown",
+        ),
+        (
+            200,
+            "Identical request is already being processed. Wait for the response before making a new request.",
+            "outcome_unknown",
+        ),
+        (200, "<html>synthetic</html>", "outcome_unknown"),
+    ],
+)
+def test_register_reads_the_provider_reply_in_the_shape_n8n_really_emits(status, body, expected):
+    version = flow_version(REGISTER)
+    reply = n8n_text_response(node_named(version, "Call eBas API"), status, body)
+    result = run_node(version, "Parse Response", reply, {"Normalize Input": REGISTER_CONTEXT})
+    assert result["state"] == expected
+    if expected == "rejected":
+        assert result["field_errors"] == {"telephone": ["Invalid"]}
+
+
+def test_register_diagnostic_names_the_failing_fields_without_values_or_provider_text():
+    version = flow_version(REGISTER)
+    reply = n8n_text_response(
+        node_named(version, "Call eBas API"),
+        200,
+        json.dumps(
+            {
+                "request_result": "fail",
+                "member_errors": {"city": ["do-not-publish"], "Not A Field 000000000000": ["x"]},
+                "submit_request_echo": {"member": {"email": "do-not-publish"}},
+            }
+        ),
+    )
+    parsed = run_node(version, "Parse Response", reply, {"Normalize Input": REGISTER_CONTEXT})
+    result = run_node(version, "Return Error", parsed, {"Parse Response": parsed})
+    assert result["diagnostic"] == {
+        "http_status": 200,
+        "request_result": "fail",
+        "error_fields": ["city"],
+    }
+    assert "do-not-publish" not in json.dumps(result)
+
+
+def test_register_reads_the_callback_acknowledgement_in_the_shape_n8n_really_emits():
+    version = flow_version(REGISTER)
+    ack = n8n_text_response(
+        node_named(version, "Report Member Status"),
+        200,
+        '{"success":true,"member":true,"checkin_id":"synthetic-checkin"}',
+    )
+    result = run_node(
+        version,
+        "Return Success",
+        {},
+        {
+            "Parse Response": {**REGISTER_CONTEXT, "success": True, "provider_accepted": True},
+            "Report Member Status": ack,
+        },
+    )
+    assert result["state"] == "registered" and result["success"] is True
 
 
 @pytest.mark.parametrize("malformed_flag", ["true", 1, None])

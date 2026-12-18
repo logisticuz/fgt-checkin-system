@@ -543,6 +543,34 @@ def test_migration_is_idempotent_has_no_sensitive_columns_or_active_only_fk_and_
 
 
 @pytest.mark.db
+def test_rejection_reason_is_logged_by_field_name_only(legacy_context, n8n_stub, caplog):
+    backend, row, payload = legacy_context
+    n8n_stub.response = {
+        **REJECTED,
+        "diagnostic": {
+            "http_status": 422,
+            "request_result": "fail",
+            "error_fields": ["phone1", "do-not-log", {"x": 1}],
+        },
+    }
+
+    async def scenario():
+        async with asgi_client(backend) as client:
+            return await client.post("/api/ebas/register", json=payload)
+
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(scenario())
+    assert response.status_code == 422 and "diagnostic" not in response.json()
+    lines = [r.getMessage() for r in caplog.records if "ebas_registration_outcome" in r.getMessage()]
+    assert lines == [
+        "ebas_registration_outcome state=rejected http_status=422 request_result=fail "
+        "fields=phone1 other_fields=1"
+    ]
+    for private in ("do-not-log", payload["personnummer"], "Check the email address"):
+        assert private not in caplog.text
+
+
+@pytest.mark.db
 def test_upstream_uses_configured_timeout(legacy_context, n8n_stub, monkeypatch):
     backend, row, payload = legacy_context
     monkeypatch.setattr(backend.ebas_legacy, "EBAS_REGISTER_TIMEOUT_SECONDS", 81)

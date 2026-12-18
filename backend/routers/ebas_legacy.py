@@ -1,5 +1,6 @@
 """Legacy registration: durable submission guard and explicit, whitelisted outcomes."""
 
+import logging
 import re
 from datetime import datetime, timezone
 
@@ -56,6 +57,10 @@ FIELD_ALIASES = {
     "phone1": "telephone",
     "phone": "telephone",
 }
+PROVIDER_FIELDS = frozenset(
+    "socialsecuritynumber firstname lastname email phone1 phone2 co street zip_code_id city "
+    "country_id renewed member_nick discord_user_id".split()
+)
 PNR_PATTERN = re.compile(r"(?<!\d)(?:\d{12}|\d{10}|\d{8}[-+]\d{4}|\d{6}[-+]\d{4})(?!\d)")
 
 
@@ -120,6 +125,24 @@ def _provider_outcome(data):
     return "unknown"
 
 
+def _log_outcome(state, data):
+    """Log why eBas refused: whitelisted status, verdict and field names, never values or text."""
+    diagnostic = data.get("diagnostic") if isinstance(data, dict) else None
+    diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
+    status, result = diagnostic.get("http_status"), diagnostic.get("request_result")
+    names = diagnostic.get("error_fields")
+    names = {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+    logger.log(
+        logging.INFO if state == "accepted" else logging.WARNING,
+        "ebas_registration_outcome state=%s http_status=%s request_result=%s fields=%s other_fields=%d",
+        state,
+        status if type(status) is int and 100 <= status <= 599 else "none",
+        result if result in ("success", "fail") else "none",
+        ",".join(sorted(names & PROVIDER_FIELDS)) or "none",
+        len(names - PROVIDER_FIELDS),
+    )
+
+
 async def _submit_legacy_ebas(checkin_id, started_at, payload):
     """An ambiguous transport result never releases the committed tombstone."""
     # Recheck the emergency switch when queued work starts, before any transport.
@@ -151,6 +174,7 @@ async def _submit_legacy_ebas(checkin_id, started_at, payload):
         if 200 <= response.status_code < 300:
             data = response.json()
             state = _provider_outcome(data)
+            _log_outcome(state, data)
         else:
             logger.warning(
                 "integration_error code=ebas_registration_http_error status=%s",

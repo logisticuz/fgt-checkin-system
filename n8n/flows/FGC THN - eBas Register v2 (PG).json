@@ -41,7 +41,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({\n  api_key: $env.EBAS_API_KEY,\n  member: {\n    socialsecuritynumber: $json.pnr, renewed: $json.renewed,\n    firstname: '', lastname: '', street: '', zip_code_id: '', city: '', country_id: '1',\n    email: $json.email, phone1: $json.phone, co: [],\n    member_nick: $json.nick || null, discord_user_id: $json.discord || null\n  }\n}) }}",
         "options": {
-          "timeout": 75000,
+          "timeout": 200000,
           "redirect": {
             "redirect": {
               "followRedirects": false
@@ -51,7 +51,8 @@
             "response": {
               "neverError": true,
               "fullResponse": true,
-              "responseFormat": "text"
+              "responseFormat": "text",
+              "outputPropertyName": "body"
             }
           }
         }
@@ -69,7 +70,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Only an explicit provider rejection permits another submit. Transport ambiguity does not.\nconst input = $('Normalize Input').first().json;\nconst ctx = { tag: input.tag || '', slug: input.slug || '', checkin_id: input.checkin_id || '' };\nconst unknown = () => [{ json: { ...ctx, success: false, state: 'outcome_unknown', retry_allowed: false } }];\nconst status = $json.statusCode;\nlet response = $json.body;\nif (!Number.isInteger(status) || status < 200 || status >= 300) return unknown();\nif (typeof response === 'string') {\n  try { response = JSON.parse(response); } catch (_) { return unknown(); }\n}\nif (!response || typeof response !== 'object' || Array.isArray(response)) return unknown();\nif (Object.prototype.hasOwnProperty.call(response, 'stored_member') && typeof response.stored_member !== 'boolean') return unknown();\nif (response.stored_member === true && response.request_result === 'success') {\n  return [{ json: { ...ctx, success: true, state: 'accepted', provider_accepted: true } }];\n}\nconst errors = response.member_errors;\nconst hasErrors = errors && typeof errors === 'object' && !Array.isArray(errors)\n  && Object.values(errors).some(value => typeof value === 'string' ? !!value.trim()\n    : Array.isArray(value) && value.some(message => typeof message === 'string' && !!message.trim()));\nif (response.request_result !== 'fail' || response.stored_member === true || !hasErrors) return unknown();\nconst aliases = { socialsecuritynumber: 'personnummer', personnummer: 'personnummer', email: 'email', phone1: 'telephone', phone: 'telephone', telephone: 'telephone' };\nconst fields = {};\nfor (const [name, value] of Object.entries(errors)) {\n  const field = Object.prototype.hasOwnProperty.call(aliases, name) ? aliases[name] : null;\n  if (!field) continue;\n  const messages = typeof value === 'string' ? [value] : value;\n  if (!Array.isArray(messages)) continue;\n  const clean = messages.filter(message => typeof message === 'string' && message.trim()).slice(0, 3)\n    .map(message => message.trim().slice(0, 200).replace(/(?<!\\d)(?:\\d{12}|\\d{10}|\\d{8}[-+]\\d{4}|\\d{6}[-+]\\d{4})(?!\\d)/g, '[personal ID]'));\n  if (clean.length) fields[field] = [...(fields[field] || []), ...clean].slice(0, 3);\n}\nreturn [{ json: { ...ctx, success: false, state: 'rejected', verified_rejection: true,\n  request_result: 'fail', retry_allowed: true, field_errors: fields } }];"
+        "jsCode": "// Only an explicit provider rejection permits another submit. Transport ambiguity does not.\nconst input = $('Normalize Input').first().json;\nconst ctx = { tag: input.tag || '', slug: input.slug || '', checkin_id: input.checkin_id || '' };\nconst status = $json.statusCode;\n// Operator log only: status, verdict word and field names. Never provider text or submitted values.\nconst diagnostic = { http_status: Number.isInteger(status) ? status : null, request_result: null, error_fields: [] };\nconst unknown = () => [{ json: { ...ctx, success: false, state: 'outcome_unknown', retry_allowed: false, diagnostic } }];\nlet response = $json.body;\n// A 4xx may carry a verified rejection, but it can never prove an acceptance.\nconst clientError = Number.isInteger(status) && status >= 400 && status < 500;\nif (!Number.isInteger(status) || ((status < 200 || status >= 300) && !clientError)) return unknown();\nif (typeof response === 'string') {\n  try { response = JSON.parse(response); } catch (_) { return unknown(); }\n}\nif (!response || typeof response !== 'object' || Array.isArray(response)) return unknown();\nif (['success', 'fail'].includes(response.request_result)) diagnostic.request_result = response.request_result;\nif (response.member_errors && typeof response.member_errors === 'object' && !Array.isArray(response.member_errors)) {\n  diagnostic.error_fields = Object.keys(response.member_errors).filter(name => /^[a-z][a-z0-9_]{0,39}$/.test(name)).slice(0, 12);\n}\nif (Object.prototype.hasOwnProperty.call(response, 'stored_member') && typeof response.stored_member !== 'boolean') return unknown();\nif (!clientError && response.stored_member === true && response.request_result === 'success') {\n  return [{ json: { ...ctx, success: true, state: 'accepted', provider_accepted: true } }];\n}\nconst errors = response.member_errors;\nconst hasErrors = errors && typeof errors === 'object' && !Array.isArray(errors)\n  && Object.values(errors).some(value => typeof value === 'string' ? !!value.trim()\n    : Array.isArray(value) && value.some(message => typeof message === 'string' && !!message.trim()));\nif (response.request_result !== 'fail' || response.stored_member === true || !hasErrors) return unknown();\n// The first identical submit is still running and may succeed, so this is not a rejection.\nif (JSON.stringify(errors).toLowerCase().includes('identical request is already being processed')) return unknown();\nconst aliases = { socialsecuritynumber: 'personnummer', personnummer: 'personnummer', email: 'email', phone1: 'telephone', phone: 'telephone', telephone: 'telephone' };\nconst fields = {};\nfor (const [name, value] of Object.entries(errors)) {\n  const field = Object.prototype.hasOwnProperty.call(aliases, name) ? aliases[name] : null;\n  if (!field) continue;\n  const messages = typeof value === 'string' ? [value] : value;\n  if (!Array.isArray(messages)) continue;\n  const clean = messages.filter(message => typeof message === 'string' && message.trim()).slice(0, 3)\n    .map(message => message.trim().slice(0, 200).replace(/(?<!\\d)(?:\\d{12}|\\d{10}|\\d{8}[-+]\\d{4}|\\d{6}[-+]\\d{4})(?!\\d)/g, '[personal ID]'));\n  if (clean.length) fields[field] = [...(fields[field] || []), ...clean].slice(0, 3);\n}\nreturn [{ json: { ...ctx, success: false, state: 'rejected', verified_rejection: true,\n  request_result: 'fail', retry_allowed: true, field_errors: fields, diagnostic } }];"
       },
       "name": "Parse Response",
       "type": "n8n-nodes-base.code",
@@ -118,7 +119,8 @@
             "response": {
               "neverError": true,
               "fullResponse": true,
-              "responseFormat": "text"
+              "responseFormat": "text",
+              "outputPropertyName": "body"
             }
           }
         },
@@ -189,7 +191,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Whitelist the public result. Never return provider bodies or execution errors.\nconst parsed = $('Parse Response').first().json;\nreturn [{ json: parsed.state === 'rejected' && parsed.verified_rejection === true\n  ? { success: false, state: 'rejected', verified_rejection: true, request_result: 'fail', retry_allowed: true, field_errors: parsed.field_errors }\n  : { success: false, state: 'outcome_unknown', retry_allowed: false } }];"
+        "jsCode": "// Whitelist the public result. Never return provider bodies or execution errors.\nconst parsed = $('Parse Response').first().json;\nreturn [{ json: parsed.state === 'rejected' && parsed.verified_rejection === true\n  ? { success: false, state: 'rejected', verified_rejection: true, request_result: 'fail', retry_allowed: true, field_errors: parsed.field_errors, diagnostic: parsed.diagnostic }\n  : { success: false, state: 'outcome_unknown', retry_allowed: false, diagnostic: parsed.diagnostic } }];"
       },
       "name": "Return Error",
       "type": "n8n-nodes-base.code",
